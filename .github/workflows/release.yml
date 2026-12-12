@@ -3,15 +3,19 @@ name: Create Release
 on:
   push:
     tags:
-      - "*"
+      - "*.*.*"
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   build-macos:
+    needs: test
     runs-on: macos-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -41,7 +45,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download binaries
         uses: actions/download-artifact@v4
