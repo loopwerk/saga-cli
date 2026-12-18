@@ -6,6 +6,7 @@ final class DevServer: @unchecked Sendable {
   private let server: HTTPServer
   private let sseConnections = SSEConnectionStore()
   private var task: Task<Void, Never>?
+  private var heartbeatTask: Task<Void, Never>?
 
   init(outputPath: String, port: Int) throws {
     let root = FileManager.default.currentDirectoryPath + "/" + outputPath
@@ -43,14 +44,29 @@ final class DevServer: @unchecked Sendable {
     if let error = outcome.withLock({ $0 }) {
       throw error
     }
+    startHeartbeat()
   }
 
   func stop() {
+    heartbeatTask?.cancel()
     task?.cancel()
   }
 
   func sendReload() {
     sseConnections.sendReload()
+  }
+
+  /// Writes an SSE comment to every open stream on a timer. Without it the server
+  /// never writes to an idle stream, so it can't tell the client has gone away and
+  /// the socket lingers in CLOSE_WAIT. A write to a dead peer fails, which ends the
+  /// handler and closes the socket.
+  private func startHeartbeat() {
+    heartbeatTask = Task { [sseConnections] in
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: 15 * 1_000_000_000)
+        sseConnections.sendHeartbeat()
+      }
+    }
   }
 }
 
@@ -68,9 +84,18 @@ final class SSEConnectionStore: @unchecked Sendable {
   }
 
   func sendReload() {
+    send("data: reload\n\n")
+  }
+
+  /// A comment line: ignored by `EventSource`, but forces a write to the socket.
+  func sendHeartbeat() {
+    send(": ping\n\n")
+  }
+
+  private func send(_ message: String) {
     let current = connections.withLock { Array($0.values) }
     for continuation in current {
-      continuation.yield(Array("data: reload\n\n".utf8))
+      continuation.yield(Array(message.utf8))
     }
   }
 }
@@ -89,7 +114,7 @@ private struct RequestHandler: HTTPHandler {
     else {
       return HTTPResponse(
         statusCode: .notFound,
-        headers: [.contentType: "text/plain"],
+        headers: HTTPHeaders([.contentType: "text/plain"]),
         body: Data("404 Not Found".utf8)
       )
     }
@@ -102,7 +127,7 @@ private struct RequestHandler: HTTPHandler {
 
     return HTTPResponse(
       statusCode: .ok,
-      headers: [.contentType: contentType, .cacheControl: "no-cache"],
+      headers: HTTPHeaders([.contentType: contentType, .cacheControl: "no-cache"]),
       body: body
     )
   }
@@ -117,7 +142,7 @@ private struct RequestHandler: HTTPHandler {
     // No Content-Length, so the body is chunked and the connection stays open.
     return HTTPResponse(
       statusCode: .ok,
-      headers: [.contentType: "text/event-stream", .cacheControl: "no-cache"],
+      headers: HTTPHeaders([.contentType: "text/event-stream", .cacheControl: "no-cache"]),
       body: HTTPBodySequence(from: SSEBody(stream: stream))
     )
   }
@@ -157,7 +182,7 @@ private struct RequestHandler: HTTPHandler {
 
   private func injectReloadScript(into html: String) -> String {
     let script = """
-    <script>new EventSource('/_reload').onmessage=function(){location.reload()}</script>
+    <script>(function(){var es;function c(){es=new EventSource('/_reload');es.onmessage=function(){location.reload()}}c();addEventListener('pagehide',function(){es.close()});addEventListener('pageshow',function(e){if(e.persisted)c()})})()</script>
     """
     if let range = html.range(of: "</body>", options: .backwards) {
       return html.replacingCharacters(in: range, with: script + "</body>")
